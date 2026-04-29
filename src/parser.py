@@ -1,8 +1,7 @@
-# parser.py - Recursive descent parser for C
-# Builds an AST from the token list produced by the lexer.
+# parser.py - Recursive descent parser
 
-from src.lexer import tokenize, Token
-from src.ast_nodes import *
+from lexer import tokenize, Token
+from ast_nodes import *
 
 
 class ParseError(Exception):
@@ -10,114 +9,79 @@ class ParseError(Exception):
 
 
 class Parser:
-    def __init__(self, tokens: list[Token]):
+    def __init__(self, tokens):
         self.tokens = tokens
         self.pos    = 0
 
-    # ─── Helpers ──────────────────────────────────────────────────────────────
-
-    def peek(self) -> Token:
+    def peek(self):
         return self.tokens[self.pos]
 
-    def peek_type(self) -> str:
+    def peek_type(self):
         return self.tokens[self.pos].type
 
-    def advance(self) -> Token:
+    def advance(self):
         tok = self.tokens[self.pos]
         self.pos += 1
         return tok
 
-    def expect(self, *types) -> Token:
+    def expect(self, *types):
         tok = self.peek()
         if tok.type not in types:
             raise ParseError(
-                f"Line {tok.line}: expected {' or '.join(types)}, "
-                f"got {tok.type} ({tok.value!r})"
+                f"Line {tok.line}: expected {' or '.join(types)}, got {tok.type}"
             )
         return self.advance()
 
-    def match(self, *types) -> bool:
+    def consume_if(self, *types):
         if self.peek_type() in types:
-            return True
-        return False
-
-    def consume_if(self, *types) -> Token | None:
-        if self.match(*types):
             return self.advance()
         return None
 
-    # ─── Type names ───────────────────────────────────────────────────────────
+    TYPE_KEYWORDS = {'KW_INT', 'KW_FLOAT', 'KW_CHAR', 'KW_VOID'}
 
-    TYPE_KEYWORDS = {
-        'KW_INT', 'KW_FLOAT', 'KW_CHAR', 'KW_VOID',
-        'KW_DOUBLE', 'KW_LONG', 'KW_SHORT',
-    }
+    def is_type_start(self):
+        return self.peek_type() in self.TYPE_KEYWORDS
 
-    def parse_type(self) -> str:
-        """Parse a type specifier and return it as a string like 'int'."""
-        self.consume_if('KW_CONST', 'KW_UNSIGNED', 'KW_SIGNED')  # optional qualifiers
+    def parse_type(self):
         tok = self.expect(*self.TYPE_KEYWORDS)
-        base = tok.value  # e.g. 'int'
-        # Handle pointer types
         stars = ''
         while self.consume_if('STAR'):
             stars += '*'
-        return base + stars
+        return tok.value + stars
 
-    def is_type_start(self) -> bool:
-        return self.peek_type() in self.TYPE_KEYWORDS or \
-               self.peek_type() in {'KW_CONST', 'KW_UNSIGNED', 'KW_SIGNED'}
-
-    # ─── Top-level ────────────────────────────────────────────────────────────
-
-    def parse(self) -> Program:
+    def parse(self):
         decls = []
         while self.peek_type() != 'EOF':
-            decls.append(self.parse_top_level_decl())
+            decls.append(self.parse_top_level())
         return Program(decls)
 
-    def parse_top_level_decl(self) -> FuncDecl | VarDecl:
-        """Either a function definition or a global variable declaration."""
+    def parse_top_level(self):
         typ  = self.parse_type()
         name = self.expect('IDENT').value
+        if self.peek_type() == 'LPAREN':
+            return self.parse_func(typ, name)
+        return self.parse_var_tail(typ, name)
 
-        if self.match('LPAREN'):
-            return self.parse_func_decl(typ, name)
-        else:
-            return self.parse_var_decl_tail(typ, name)
-
-    # ─── Function declaration ─────────────────────────────────────────────────
-
-    def parse_func_decl(self, return_type: str, name: str) -> FuncDecl:
+    def parse_func(self, return_type, name):
         self.expect('LPAREN')
-        params = self.parse_param_list()
-        self.expect('RPAREN')
+        params = []
+        if not self.consume_if('RPAREN'):
+            params.append(self.parse_param())
+            while self.consume_if('COMMA'):
+                params.append(self.parse_param())
+            self.expect('RPAREN')
         body = self.parse_block()
         return FuncDecl(return_type, name, params, body)
 
-    def parse_param_list(self) -> list[tuple[str, str]]:
-        params = []
-        if self.match('RPAREN'):
-            return params
-        if self.match('KW_VOID') and self.tokens[self.pos + 1].type == 'RPAREN':
-            self.advance()  # consume 'void'
-            return params
-        params.append(self.parse_param())
-        while self.consume_if('COMMA'):
-            params.append(self.parse_param())
-        return params
-
-    def parse_param(self) -> tuple[str, str]:
+    def parse_param(self):
         typ  = self.parse_type()
         name = self.expect('IDENT').value
         return (typ, name)
 
-    # ─── Block / statements ───────────────────────────────────────────────────
-
-    def parse_block(self) -> Block:
+    def parse_block(self):
         self.expect('LBRACE')
         stmts = []
-        while not self.match('RBRACE'):
+        while self.peek_type() != 'RBRACE':
             if self.peek_type() == 'EOF':
                 raise ParseError("Unexpected EOF inside block")
             stmts.append(self.parse_stmt())
@@ -126,102 +90,86 @@ class Parser:
 
     def parse_stmt(self):
         t = self.peek_type()
+        if t == 'KW_IF':     return self.parse_if()
+        if t == 'KW_WHILE':  return self.parse_while()
+        if t == 'KW_FOR':    return self.parse_for()
+        if t == 'KW_RETURN': return self.parse_return()
+        if t == 'LBRACE':    return self.parse_block()
+        if t == 'IDENT' and self.peek().value == 'print':
+            return self.parse_print()
+        if self.is_type_start():
+            return self.parse_local_var()
+        expr = self.parse_expr()
+        self.expect('SEMI')
+        return ExprStmt(expr)
 
-        if t == 'KW_IF':
-            return self.parse_if()
-        elif t == 'KW_WHILE':
-            return self.parse_while()
-        elif t == 'KW_FOR':
-            return self.parse_for()
-        elif t == 'KW_RETURN':
-            return self.parse_return()
-        elif t == 'KW_BREAK':
-            self.advance()
-            self.expect('SEMI')
-            return ExprStmt(Var('__break__'))   # simple sentinel
-        elif t == 'KW_CONTINUE':
-            self.advance()
-            self.expect('SEMI')
-            return ExprStmt(Var('__continue__'))
-        elif t == 'LBRACE':
-            return self.parse_block()
-        elif self.is_type_start():
-            return self.parse_local_var_decl()
-        else:
-            expr = self.parse_expr()
-            self.expect('SEMI')
-            return ExprStmt(expr)
-
-    def parse_if(self) -> IfStmt:
+    def parse_if(self):
         self.expect('KW_IF')
         self.expect('LPAREN')
         cond = self.parse_expr()
         self.expect('RPAREN')
         then = self.parse_stmt()
-        else_ = None
-        if self.consume_if('KW_ELSE'):
-            else_ = self.parse_stmt()
+        else_ = self.parse_stmt() if self.consume_if('KW_ELSE') else None
         return IfStmt(cond, then, else_)
 
-    def parse_while(self) -> WhileStmt:
+    def parse_while(self):
         self.expect('KW_WHILE')
         self.expect('LPAREN')
         cond = self.parse_expr()
         self.expect('RPAREN')
-        body = self.parse_stmt()
-        return WhileStmt(cond, body)
+        return WhileStmt(cond, self.parse_stmt())
 
-    def parse_for(self) -> ForStmt:
+    def parse_for(self):
         self.expect('KW_FOR')
         self.expect('LPAREN')
-        # init
         if self.is_type_start():
-            init = self.parse_local_var_decl()
-        elif self.match('SEMI'):
+            init = self.parse_local_var()
+        elif self.peek_type() == 'SEMI':
             self.advance(); init = None
         else:
             init = ExprStmt(self.parse_expr()); self.expect('SEMI')
-        # condition
-        cond = None if self.match('SEMI') else self.parse_expr()
+        cond = None
+        if self.peek_type() != 'SEMI':
+            cond = self.parse_expr()
         self.expect('SEMI')
-        # update
-        upd = None if self.match('RPAREN') else self.parse_expr()
+        update = None
+        if self.peek_type() != 'RPAREN':
+            update = self.parse_expr()
         self.expect('RPAREN')
-        body = self.parse_stmt()
-        return ForStmt(init, cond, upd, body)
+        return ForStmt(init, cond, update, self.parse_stmt())
 
-    def parse_return(self) -> ReturnStmt:
+    def parse_print(self):
+        self.advance()
+        self.expect('LPAREN')
+        val = self.parse_expr()
+        self.expect('RPAREN')
+        self.expect('SEMI')
+        return PrintStmt(val)
+
+    def parse_return(self):
         self.expect('KW_RETURN')
-        val = None
-        if not self.match('SEMI'):
-            val = self.parse_expr()
+        val = None if self.peek_type() == 'SEMI' else self.parse_expr()
         self.expect('SEMI')
         return ReturnStmt(val)
 
-    def parse_local_var_decl(self) -> VarDecl:
+    def parse_local_var(self):
         typ  = self.parse_type()
         name = self.expect('IDENT').value
-        return self.parse_var_decl_tail(typ, name)
+        return self.parse_var_tail(typ, name)
 
-    def parse_var_decl_tail(self, typ: str, name: str) -> VarDecl:
-        init = None
-        if self.consume_if('ASSIGN'):
-            init = self.parse_expr()
+    def parse_var_tail(self, typ, name):
+        init = self.parse_expr() if self.consume_if('ASSIGN') else None
         self.expect('SEMI')
         return VarDecl(typ, name, init)
 
-    # ─── Expressions (Pratt / precedence climbing) ────────────────────────────
+    def parse_expr(self):      return self.parse_assign()
 
-    def parse_expr(self):
-        return self.parse_assignment()
-
-    def parse_assignment(self):
+    def parse_assign(self):
         left = self.parse_or()
         if self.consume_if('ASSIGN'):
             if not isinstance(left, Var):
                 raise ParseError("Left side of assignment must be a variable")
-            right = self.parse_assignment()  # right-associative
-            return Assign(left.name, right)
+            return Assign(left.name, self.parse_assign())
         return left
 
     def parse_or(self):
@@ -231,41 +179,38 @@ class Parser:
         return left
 
     def parse_and(self):
-        left = self.parse_equality()
+        left = self.parse_eq()
         while self.consume_if('AND'):
-            left = BinOp('&&', left, self.parse_equality())
+            left = BinOp('&&', left, self.parse_eq())
         return left
 
-    def parse_equality(self):
-        left = self.parse_relational()
+    def parse_eq(self):
+        left = self.parse_rel()
         while True:
-            if self.consume_if('EQ'):
-                left = BinOp('==', left, self.parse_relational())
-            elif self.consume_if('NEQ'):
-                left = BinOp('!=', left, self.parse_relational())
-            else:
-                break
-        return left
-
-    def parse_relational(self):
-        left = self.parse_additive()
-        while True:
-            if   self.consume_if('LT'):  left = BinOp('<',  left, self.parse_additive())
-            elif self.consume_if('GT'):  left = BinOp('>',  left, self.parse_additive())
-            elif self.consume_if('LEQ'): left = BinOp('<=', left, self.parse_additive())
-            elif self.consume_if('GEQ'): left = BinOp('>=', left, self.parse_additive())
+            if   self.consume_if('EQ'):  left = BinOp('==', left, self.parse_rel())
+            elif self.consume_if('NEQ'): left = BinOp('!=', left, self.parse_rel())
             else: break
         return left
 
-    def parse_additive(self):
-        left = self.parse_multiplicative()
+    def parse_rel(self):
+        left = self.parse_add()
         while True:
-            if   self.consume_if('PLUS'):  left = BinOp('+', left, self.parse_multiplicative())
-            elif self.consume_if('MINUS'): left = BinOp('-', left, self.parse_multiplicative())
+            if   self.consume_if('LT'):  left = BinOp('<',  left, self.parse_add())
+            elif self.consume_if('GT'):  left = BinOp('>',  left, self.parse_add())
+            elif self.consume_if('LEQ'): left = BinOp('<=', left, self.parse_add())
+            elif self.consume_if('GEQ'): left = BinOp('>=', left, self.parse_add())
             else: break
         return left
 
-    def parse_multiplicative(self):
+    def parse_add(self):
+        left = self.parse_mul()
+        while True:
+            if   self.consume_if('PLUS'):  left = BinOp('+', left, self.parse_mul())
+            elif self.consume_if('MINUS'): left = BinOp('-', left, self.parse_mul())
+            else: break
+        return left
+
+    def parse_mul(self):
         left = self.parse_unary()
         while True:
             if   self.consume_if('STAR'):  left = BinOp('*', left, self.parse_unary())
@@ -275,89 +220,34 @@ class Parser:
         return left
 
     def parse_unary(self):
-        if self.consume_if('MINUS'):
-            return UnaryOp('-', self.parse_unary())
-        if self.consume_if('NOT'):
-            return UnaryOp('!', self.parse_unary())
-        if self.consume_if('AMP'):
-            return UnaryOp('&', self.parse_unary())
-        if self.consume_if('STAR'):
-            return UnaryOp('*', self.parse_unary())
-        return self.parse_postfix()
-
-    def parse_postfix(self):
-        left = self.parse_primary()
-        while True:
-            if self.consume_if('INC'):
-                left = UnaryOp('post++', left)
-            elif self.consume_if('DEC'):
-                left = UnaryOp('post--', left)
-            else:
-                break
-        return left
+        if self.consume_if('MINUS'): return UnaryOp('-', self.parse_unary())
+        if self.consume_if('NOT'):   return UnaryOp('!', self.parse_unary())
+        return self.parse_primary()
 
     def parse_primary(self):
         tok = self.peek()
-
-        if tok.type == 'INT_LIT':
-            self.advance(); return IntLiteral(tok.value)
-        if tok.type == 'FLOAT_LIT':
-            self.advance(); return FloatLiteral(tok.value)
-        if tok.type == 'CHAR_LIT':
-            self.advance(); return CharLiteral(tok.value)
-        if tok.type == 'STRING_LIT':
-            self.advance(); return StringLiteral(tok.value)
-
+        if tok.type == 'INT_LIT':    self.advance(); return IntLiteral(tok.value)
+        if tok.type == 'FLOAT_LIT':  self.advance(); return FloatLiteral(tok.value)
+        if tok.type == 'CHAR_LIT':   self.advance(); return CharLiteral(tok.value)
+        if tok.type == 'STRING_LIT': self.advance(); return StringLiteral(tok.value)
         if tok.type == 'IDENT':
             self.advance()
-            # Function call?
             if self.consume_if('LPAREN'):
                 args = []
-                if not self.match('RPAREN'):
+                if not self.consume_if('RPAREN'):
                     args.append(self.parse_expr())
                     while self.consume_if('COMMA'):
                         args.append(self.parse_expr())
-                self.expect('RPAREN')
+                    self.expect('RPAREN')
                 return FuncCall(tok.value, args)
             return Var(tok.value)
-
         if tok.type == 'LPAREN':
             self.advance()
             expr = self.parse_expr()
             self.expect('RPAREN')
             return expr
-
-        raise ParseError(
-            f"Line {tok.line}: unexpected token {tok.type} ({tok.value!r})"
-        )
+        raise ParseError(f"Line {tok.line}: unexpected token {tok.type}")
 
 
-# ─── Convenience entry point ──────────────────────────────────────────────────
-
-def parse(source: str) -> Program:
-    tokens = tokenize(source)
-    return Parser(tokens).parse()
-
-
-# ─── Quick test ───────────────────────────────────────────────────────────────
-
-if __name__ == '__main__':
-    import ast as _ast
-
-    src = """
-    int add(int a, int b) {
-        return a + b;
-    }
-
-    int main() {
-        int x = 5 + 3;
-        int y = add(x, 2);
-        if (y > 6) {
-            return y;
-        }
-        return 0;
-    }
-    """
-    tree = parse(src)
-    for decl in tree.declarations:
-        print(decl)
+def parse(source):
+    return Parser(tokenize(source)).parse()

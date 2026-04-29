@@ -1,284 +1,291 @@
-# codegen.py - Generate x86-64 AT&T syntax assembly from TAC IR
-#
-# Simplified register allocator: uses a fixed set of caller-saved registers,
-# spills to the stack when they're all busy.
-#
-# Output can be assembled with:
-#   gcc -o program output.s   (links against libc for printf etc.)
+# codegen.py - ARM64 assembly for Apple Silicon (M1/M2/M3)
+# Uses a hand-written print_int routine instead of printf
 
-from src.ir_gen import generate_ir
-from src.optimizer import optimize
+from ast_nodes import *
 
-
-# x86-64 calling convention (System V AMD64 ABI)
-ARG_REGS   = ['%rdi', '%rsi', '%rdx', '%rcx', '%r8', '%r9']
-WORK_REGS  = ['%rax', '%rbx', '%r10', '%r11', '%r12', '%r13', '%r14', '%r15']
-RETURN_REG = '%rax'
-
+ARG_REGS = ['x0', 'x1', 'x2', 'x3', 'x4', 'x5']
+FRAME    = 512
 
 class CodeGen:
     def __init__(self):
-        self.output: list[str] = []
-        self._reg_map:  dict[str, str] = {}   # temp name → register or stack slot
-        self._stack_offset = 0                 # current local frame size (bytes)
-        self._string_lits: list[tuple[str, str]] = []  # (label, value)
-        self._str_count = 0
-        self._current_params: list[tuple[str, str]] = []
+        self.output      = []
+        self._slots      = {}
+        self._offset     = 0
+        self._tmp        = 0
+        self._label      = 0
+        self._fmt_needed = False
 
-    def emit(self, line: str):
+    def emit(self, line):
         self.output.append(line)
 
-    def generate(self, instructions: list[tuple]) -> str:
+    def new_temp(self):
+        t = f'__t{self._tmp}'; self._tmp += 1; return t
+
+    def new_label(self, hint='L'):
+        l = f'{hint}{self._label}'; self._label += 1; return l
+
+    def slot(self, name):
+        if name not in self._slots:
+            self._offset += 16
+            self._slots[name] = self._offset
+        return self._slots[name]
+
+    def load(self, name):
+        self.emit(f'\tldr x9, [sp, #{self.slot(name)}]')
+
+    def store(self, name):
+        self.emit(f'\tstr x9, [sp, #{self.slot(name)}]')
+
+    def generate(self, program):
         self.emit('\t.text')
-
-        i = 0
-        while i < len(instructions):
-            instr = instructions[i]
-            op    = instr[0]
-
-            if op == 'func_begin':
-                self._gen_func_prologue(instr[1], instr[2])
-                # Collect all temporaries in this function to pre-allocate stack
-                self._stack_offset = 0
-                self._reg_map.clear()
-                self._current_params = instr[2]
-                # Map parameters: first 6 go in arg registers, rest on stack
-                for idx, (_, pname) in enumerate(instr[2]):
-                    if idx < len(ARG_REGS):
-                        slot = self._new_stack_slot()
-                        self.emit(f"\tmovq {ARG_REGS[idx]}, {slot}")
-                        self._reg_map[pname] = slot
-                    # TODO: handle >6 params (stack-passed args)
-
-            elif op == 'func_end':
-                self._gen_func_epilogue()
-
-            elif op == 'label':
-                self.emit(f"{instr[1]}:")
-
-            elif op == 'assign':
-                _, dest, src = instr
-                src_op  = self._resolve(src)
-                dest_op = self._slot(dest)
-                if src_op != dest_op:
-                    self.emit(f"\tmovq {src_op}, %rax")
-                    self.emit(f"\tmovq %rax, {dest_op}")
-
-            elif op == 'binop':
-                self._gen_binop(instr)
-
-            elif op == 'unary':
-                _, dest, uop, src = instr
-                src_op  = self._resolve(src)
-                dest_op = self._slot(dest)
-                if uop == '-':
-                    self.emit(f"\tmovq {src_op}, %rax")
-                    self.emit(f"\tnegq %rax")
-                    self.emit(f"\tmovq %rax, {dest_op}")
-                elif uop == '!':
-                    self.emit(f"\tmovq {src_op}, %rax")
-                    self.emit(f"\ttestq %rax, %rax")
-                    self.emit(f"\tsete %al")
-                    self.emit(f"\tmovzbq %al, %rax")
-                    self.emit(f"\tmovq %rax, {dest_op}")
-
-            elif op == 'cjump':
-                _, cond, true_lbl, false_lbl = instr
-                cond_op = self._resolve(cond)
-                self.emit(f"\tmovq {cond_op}, %rax")
-                self.emit(f"\ttestq %rax, %rax")
-                if true_lbl:
-                    self.emit(f"\tjne {true_lbl}")
-                if false_lbl:
-                    self.emit(f"\tje {false_lbl}")
-
-            elif op == 'jump':
-                self.emit(f"\tjmp {instr[1]}")
-
-            elif op == 'param':
-                pass  # params are consumed by 'call'
-
-            elif op == 'call':
-                self._gen_call(instr, instructions, i)
-
-            elif op == 'return':
-                val = instr[1]
-                if val is not None:
-                    src_op = self._resolve(val)
-                    self.emit(f"\tmovq {src_op}, {RETURN_REG}")
-                self.emit(f"\tleave")
-                self.emit(f"\tret")
-
-            i += 1
-
-        # Emit string literal section
-        if self._string_lits:
-            self.emit('\n\t.section .rodata')
-            for lbl, val in self._string_lits:
-                self.emit(f'{lbl}:')
-                escaped = val.replace('\\n', '\\n')
-                self.emit(f'\t.string "{escaped}"')
-
+        for decl in program.declarations:
+            self.gen(decl)
+        if self._fmt_needed:
+            self._emit_print_int()
         return '\n'.join(self.output)
 
-    # ─── Prologue / epilogue ──────────────────────────────────────────────────
+    def _emit_print_int(self):
+        """
+        Hand-written ARM64 print_int routine.
+        Takes integer in x0, converts to decimal string, writes to stdout.
+        No external library calls needed.
+        """
+        self.emit('\n\t.p2align 2')
+        self.emit('_print_int:')
+        # Prologue
+        self.emit('\tsub sp, sp, #48')
+        self.emit('\tstp x29, x30, [sp, #32]')
+        self.emit('\tadd x29, sp, #32')
+        # x0 = number to print
+        # Build digits on stack in reverse, then write
+        self.emit('\tmov x1, #10')          # divisor
+        self.emit('\tmov x2, sp')           # buffer pointer (start)
+        self.emit('\tmov x3, #0')           # digit count
+        # Handle zero specially
+        self.emit('\tcbnz x0, _pi_nonzero')
+        self.emit('\tmov x4, #48')          # ASCII '0'
+        self.emit('\tstrb w4, [x2]')
+        self.emit('\tmov x3, #1')
+        self.emit('\tb _pi_write')
+        self.emit('_pi_nonzero:')
+        # Handle negative
+        self.emit('\tmov x5, #0')           # x5 = negative flag
+        self.emit('\tcmp x0, #0')
+        self.emit('\tbge _pi_positive')
+        self.emit('\tmov x5, #1')
+        self.emit('\tneg x0, x0')
+        self.emit('_pi_positive:')
+        self.emit('_pi_loop:')
+        self.emit('\tcbz x0, _pi_done')
+        self.emit('\tudiv x4, x0, x1')      # x4 = x0 / 10
+        self.emit('\tmsub x6, x4, x1, x0') # x6 = x0 - (x4*10)  remainder
+        self.emit('\tadd x6, x6, #48')      # to ASCII
+        self.emit('\tstrb w6, [x2, x3]')
+        self.emit('\tadd x3, x3, #1')
+        self.emit('\tmov x0, x4')
+        self.emit('\tb _pi_loop')
+        self.emit('_pi_done:')
+        # Add minus sign if negative
+        self.emit('\tcbz x5, _pi_no_neg')
+        self.emit('\tmov x4, #45')          # ASCII '-'
+        self.emit('\tstrb w4, [x2, x3]')
+        self.emit('\tadd x3, x3, #1')
+        self.emit('_pi_no_neg:')
+        # Reverse the digits in buffer
+        self.emit('\tmov x6, #0')           # left index
+        self.emit('\tsub x7, x3, #1')       # right index
+        self.emit('_pi_rev:')
+        self.emit('\tcmp x6, x7')
+        self.emit('\tbge _pi_rev_done')
+        self.emit('\tldrb w4, [x2, x6]')
+        self.emit('\tldrb w8, [x2, x7]')
+        self.emit('\tstrb w8, [x2, x6]')
+        self.emit('\tstrb w4, [x2, x7]')
+        self.emit('\tadd x6, x6, #1')
+        self.emit('\tsub x7, x7, #1')
+        self.emit('\tb _pi_rev')
+        self.emit('_pi_rev_done:')
+        # Add newline
+        self.emit('_pi_write:')
+        self.emit('\tmov x4, #10')          # newline
+        self.emit('\tstrb w4, [x2, x3]')
+        self.emit('\tadd x3, x3, #1')
+        # write(1, buf, len)  — syscall
+        self.emit('\tmov x0, #1')           # fd = stdout
+        self.emit('\tmov x1, x2')           # buf
+        self.emit('\tmov x2, x3')           # len
+        self.emit('\tmov x16, #4')          # macOS write syscall
+        self.emit('\tsvc #0x80')
+        # Epilogue
+        self.emit('\tldp x29, x30, [sp, #32]')
+        self.emit('\tadd sp, sp, #48')
+        self.emit('\tret')
 
-    def _gen_func_prologue(self, name: str, params):
-        self.emit(f'\n\t.globl {name}')
-        self.emit(f'\t.type {name}, @function')
-        self.emit(f'{name}:')
-        self.emit(f'\tpushq %rbp')
-        self.emit(f'\tmovq %rsp, %rbp')
-        # Reserve stack space (we'll use a generous fixed frame; real compilers
-        # do a second pass to know the exact size)
-        self.emit(f'\tsubq $256, %rsp')
+    def gen(self, node):
+        return getattr(self, f'gen_{type(node).__name__}')(node)
 
-    def _gen_func_epilogue(self):
-        # Emit a final leave/ret in case the function doesn't have an explicit
-        # return at the end (e.g. void functions)
-        self.emit(f'\tleave')
+    def gen_FuncDecl(self, node):
+        self._slots  = {}
+        self._offset = 0
+        self._tmp    = 0
+        self.emit(f'\n\t.globl _{node.name}')
+        self.emit(f'\t.p2align 2')
+        self.emit(f'_{node.name}:')
+        self.emit(f'\tsub sp, sp, #{FRAME}')
+        self.emit(f'\tstp x29, x30, [sp, #{FRAME - 16}]')
+        self.emit(f'\tadd x29, sp, #{FRAME - 16}')
+        for i, (_, pname) in enumerate(node.params):
+            if i < len(ARG_REGS):
+                self._offset += 16
+                self._slots[pname] = self._offset
+                self.emit(f'\tstr {ARG_REGS[i]}, [sp, #{self._slots[pname]}]')
+        self.gen(node.body)
+        self.emit(f'\tldp x29, x30, [sp, #{FRAME - 16}]')
+        self.emit(f'\tadd sp, sp, #{FRAME}')
         self.emit(f'\tret')
 
-    # ─── Stack slot management ────────────────────────────────────────────────
+    def gen_VarDecl(self, node):
+        if node.init:
+            self.gen_expr(node.init)
+            self.store(node.name)
+        else:
+            self.slot(node.name)
 
-    def _new_stack_slot(self) -> str:
-        self._stack_offset += 8
-        return f"-{self._stack_offset}(%rbp)"
+    def gen_Block(self, node):
+        for stmt in node.stmts:
+            self.gen(stmt)
 
-    def _slot(self, name: str) -> str:
-        """Return (or create) the stack slot for a temp/variable."""
-        if name not in self._reg_map:
-            self._reg_map[name] = self._new_stack_slot()
-        return self._reg_map[name]
+    def gen_ExprStmt(self, node):
+        self.gen_expr(node.expr)
 
-    def _resolve(self, v) -> str:
-        """Turn a value (const or temp name) into an assembly operand."""
-        if isinstance(v, int):
-            return f"${v}"
-        if isinstance(v, float):
-            # Simplified: cast to int for now
-            return f"${int(v)}"
-        if isinstance(v, str) and v.startswith("'"):
-            # string literal reference
-            lbl = self._intern_string(v[1:-1])
-            return f"${lbl}"
-        # It's a variable/temp name
-        return self._slot(v)
+    def gen_IfStmt(self, node):
+        else_lbl = self.new_label('else')
+        end_lbl  = self.new_label('endif')
+        self.gen_expr(node.condition)
+        self.emit(f'\tcbz x9, {else_lbl}')
+        self.gen(node.then_branch)
+        self.emit(f'\tb {end_lbl}')
+        self.emit(f'\t.p2align 2')
+        self.emit(f'{else_lbl}:')
+        if node.else_branch:
+            self.gen(node.else_branch)
+        self.emit(f'\t.p2align 2')
+        self.emit(f'{end_lbl}:')
 
-    def _intern_string(self, val: str) -> str:
-        lbl = f".Lstr{self._str_count}"
-        self._str_count += 1
-        self._string_lits.append((lbl, val))
-        return lbl
+    def gen_WhileStmt(self, node):
+        top_lbl = self.new_label('while')
+        end_lbl = self.new_label('wend')
+        self.emit(f'\t.p2align 2')
+        self.emit(f'{top_lbl}:')
+        self.gen_expr(node.condition)
+        self.emit(f'\tcbz x9, {end_lbl}')
+        self.gen(node.body)
+        self.emit(f'\tb {top_lbl}')
+        self.emit(f'\t.p2align 2')
+        self.emit(f'{end_lbl}:')
 
-    # ─── Binary operations ────────────────────────────────────────────────────
+    def gen_ForStmt(self, node):
+        top_lbl = self.new_label('for')
+        end_lbl = self.new_label('fend')
+        if node.init:
+            self.gen(node.init)
+        self.emit(f'\t.p2align 2')
+        self.emit(f'{top_lbl}:')
+        if node.condition:
+            self.gen_expr(node.condition)
+            self.emit(f'\tcbz x9, {end_lbl}')
+        self.gen(node.body)
+        if node.update:
+            self.gen_expr(node.update)
+        self.emit(f'\tb {top_lbl}')
+        self.emit(f'\t.p2align 2')
+        self.emit(f'{end_lbl}:')
 
-    def _gen_binop(self, instr):
-        _, dest, op, left, right = instr
-        l_op    = self._resolve(left)
-        r_op    = self._resolve(right)
-        dest_op = self._slot(dest)
+    def gen_PrintStmt(self, node):
+        self._fmt_needed = True
+        self.gen_expr(node.value)
+        self.emit(f'\tmov x0, x9')
+        self.emit(f'\tbl _print_int')
 
-        if op in ('+', '-', '*'):
-            self.emit(f"\tmovq {l_op}, %rax")
-            if op == '+':
-                self.emit(f"\taddq {r_op}, %rax")
-            elif op == '-':
-                self.emit(f"\tsubq {r_op}, %rax")
-            elif op == '*':
-                self.emit(f"\timulq {r_op}, %rax")
-            self.emit(f"\tmovq %rax, {dest_op}")
+    def gen_ReturnStmt(self, node):
+        if node.value:
+            self.gen_expr(node.value)
+            self.emit(f'\tmov x0, x9')
+        else:
+            self.emit(f'\tmov x0, #0')
+        self.emit(f'\tldp x29, x30, [sp, #{FRAME - 16}]')
+        self.emit(f'\tadd sp, sp, #{FRAME}')
+        self.emit(f'\tret')
 
-        elif op == '/':
-            self.emit(f"\tmovq {l_op}, %rax")
-            self.emit(f"\tcqto")                   # sign-extend rax into rdx:rax
-            self.emit(f"\tmovq {r_op}, %rcx")
-            self.emit(f"\tidivq %rcx")
-            self.emit(f"\tmovq %rax, {dest_op}")   # quotient in rax
+    def gen_expr(self, node):
+        return getattr(self, f'expr_{type(node).__name__}')(node)
 
+    def expr_IntLiteral(self, node):
+        self.emit(f'\tmov x9, #{node.value}')
+
+    def expr_FloatLiteral(self, node):
+        self.emit(f'\tmov x9, #{int(node.value)}')
+
+    def expr_CharLiteral(self, node):
+        self.emit(f'\tmov x9, #{ord(node.value)}')
+
+    def expr_Var(self, node):
+        self.load(node.name)
+
+    def expr_Assign(self, node):
+        self.gen_expr(node.value)
+        self.store(node.name)
+
+    def expr_BinOp(self, node):
+        self.gen_expr(node.left)
+        tmp = self.new_temp()
+        self.store(tmp)
+        self.gen_expr(node.right)
+        self.emit(f'\tmov x10, x9')
+        self.load(tmp)
+        op = node.op
+        if   op == '+': self.emit(f'\tadd x9, x9, x10')
+        elif op == '-': self.emit(f'\tsub x9, x9, x10')
+        elif op == '*': self.emit(f'\tmul x9, x9, x10')
+        elif op == '/': self.emit(f'\tsdiv x9, x9, x10')
         elif op == '%':
-            self.emit(f"\tmovq {l_op}, %rax")
-            self.emit(f"\tcqto")
-            self.emit(f"\tmovq {r_op}, %rcx")
-            self.emit(f"\tidivq %rcx")
-            self.emit(f"\tmovq %rdx, {dest_op}")   # remainder in rdx
-
-        elif op in ('==', '!=', '<', '>', '<=', '>='):
-            set_map = {
-                '==': 'sete', '!=': 'setne',
-                '<':  'setl', '>':  'setg',
-                '<=': 'setle','>=': 'setge',
-            }
-            self.emit(f"\tmovq {l_op}, %rax")
-            self.emit(f"\tcmpq {r_op}, %rax")
-            self.emit(f"\t{set_map[op]} %al")
-            self.emit(f"\tmovzbq %al, %rax")
-            self.emit(f"\tmovq %rax, {dest_op}")
-
+            self.emit(f'\tsdiv x11, x9, x10')
+            self.emit(f'\tmul  x11, x11, x10')
+            self.emit(f'\tsub  x9,  x9,  x11')
+        elif op in ('==','!=','<','>','<=','>='):
+            self.emit(f'\tcmp x9, x10')
+            cset = {'==':'eq','!=':'ne','<':'lt',
+                    '>':'gt','<=':'le','>=':'ge'}[op]
+            self.emit(f'\tcset x9, {cset}')
         elif op == '&&':
-            self.emit(f"\tmovq {l_op}, %rax")
-            self.emit(f"\ttestq %rax, %rax")
-            self.emit(f"\tsetne %al")
-            self.emit(f"\tmovq {r_op}, %rcx")
-            self.emit(f"\ttestq %rcx, %rcx")
-            self.emit(f"\tsetne %cl")
-            self.emit(f"\tandb %cl, %al")
-            self.emit(f"\tmovzbq %al, %rax")
-            self.emit(f"\tmovq %rax, {dest_op}")
-
+            self.emit(f'\tcmp x9,  #0'); self.emit(f'\tcset x9,  ne')
+            self.emit(f'\tcmp x10, #0'); self.emit(f'\tcset x10, ne')
+            self.emit(f'\tand x9, x9, x10')
         elif op == '||':
-            self.emit(f"\tmovq {l_op}, %rax")
-            self.emit(f"\torq {r_op}, %rax")
-            self.emit(f"\tsetne %al")
-            self.emit(f"\tmovzbq %al, %rax")
-            self.emit(f"\tmovq %rax, {dest_op}")
+            self.emit(f'\torr x9, x9, x10')
+            self.emit(f'\tcmp x9, #0')
+            self.emit(f'\tcset x9, ne')
 
-    # ─── Function calls ───────────────────────────────────────────────────────
+    def expr_UnaryOp(self, node):
+        self.gen_expr(node.operand)
+        if node.op == '-':
+            self.emit(f'\tneg x9, x9')
+        elif node.op == '!':
+            self.emit(f'\tcmp x9, #0')
+            self.emit(f'\tcset x9, eq')
 
-    def _gen_call(self, call_instr, all_instrs, call_idx):
-        _, dest, func_name, arg_names = call_instr
-        dest_op = self._slot(dest)
-
-        # Move args into argument registers
-        for idx, arg in enumerate(arg_names):
-            if idx >= len(ARG_REGS):
-                break  # TODO: push extra args onto stack
-            arg_op = self._resolve(arg)
-            self.emit(f"\tmovq {arg_op}, {ARG_REGS[idx]}")
-
-        # Align stack to 16 bytes before call (ABI requirement)
-        self.emit(f"\tcall {func_name}")
-        self.emit(f"\tmovq {RETURN_REG}, {dest_op}")
+    def expr_FuncCall(self, node):
+        for i, arg in enumerate(node.args):
+            self.gen_expr(arg)
+            if i < len(ARG_REGS):
+                self.emit(f'\tmov {ARG_REGS[i]}, x9')
+        self.emit(f'\tbl _{node.name}')
+        self.emit(f'\tmov x9, x0')
 
 
-# ─── Convenience entry point ──────────────────────────────────────────────────
-
-def compile_to_asm(source: str, optimize_ir: bool = True) -> str:
-    from src.parser import parse
-    from src.semantic import analyze
-
+def compile_to_asm(source):
+    from parser   import parse
+    from semantic import analyze
     tree = parse(source)
     analyze(tree)
-    ir   = generate_ir(tree)
-    if optimize_ir:
-        ir = optimize(ir)
-    gen  = CodeGen()
-    return gen.generate(ir)
-
-
-# ─── Quick test ───────────────────────────────────────────────────────────────
-
-if __name__ == '__main__':
-    src = """
-    int add(int a, int b) {
-        return a + b;
-    }
-
-    int main() {
-        int x = 5 + 3;
-        int y = add(x, 2);
-        return y;
-    }
-    """
-    asm = compile_to_asm(src)
-    print(asm)
+    return CodeGen().generate(tree)

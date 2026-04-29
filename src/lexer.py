@@ -1,125 +1,100 @@
-# lexer.py - Tokenizes C source code into a stream of tokens
+# lexer.py - Tokenizes C source code
 
 import re
 
-# ─── Token types ──────────────────────────────────────────────────────────────
-
-# Keywords
 KEYWORDS = {
-    'int', 'float', 'char', 'void', 'double', 'long', 'short',
-    'if', 'else', 'while', 'for', 'return', 'break', 'continue',
-    'struct', 'typedef', 'sizeof', 'const', 'unsigned', 'signed',
+    'int', 'float', 'char', 'void',
+    'if', 'else', 'while', 'for', 'return',
+    'break', 'continue',
 }
 
-# Each token is (pattern, token_type)
-# Order matters — longer/more specific patterns first
 TOKEN_PATTERNS = [
-    (r'[ \t\r\n]+',             None),           # whitespace — skip
-    (r'//[^\n]*',               None),           # line comment — skip
-    (r'/\*.*?\*/',              None),           # block comment — skip (re.DOTALL)
-    (r'\d+\.\d*|\.\d+',        'FLOAT_LIT'),    # float literal
-    (r'\d+',                    'INT_LIT'),      # integer literal
-    (r"'\\?.'",                 'CHAR_LIT'),     # char literal: 'a' or '\n'
-    (r'"[^"]*"',                'STRING_LIT'),   # string literal
-    (r'[a-zA-Z_]\w*',          'IDENT'),        # identifier / keyword
-    (r'==',                     'EQ'),
-    (r'!=',                     'NEQ'),
-    (r'<=',                     'LEQ'),
-    (r'>=',                     'GEQ'),
-    (r'&&',                     'AND'),
-    (r'\|\|',                   'OR'),
-    (r'\+\+',                   'INC'),
-    (r'--',                     'DEC'),
-    (r'<',                      'LT'),
-    (r'>',                      'GT'),
-    (r'=',                      'ASSIGN'),
-    (r'\+',                     'PLUS'),
-    (r'-',                      'MINUS'),
-    (r'\*',                     'STAR'),
-    (r'/',                      'SLASH'),
-    (r'%',                      'MOD'),
-    (r'!',                      'NOT'),
-    (r'&',                      'AMP'),
-    (r'\(',                     'LPAREN'),
-    (r'\)',                     'RPAREN'),
-    (r'\{',                     'LBRACE'),
-    (r'\}',                     'RBRACE'),
-    (r'\[',                     'LBRACKET'),
-    (r'\]',                     'RBRACKET'),
-    (r';',                      'SEMI'),
-    (r',',                      'COMMA'),
+    (r'[ \t\r\n]+',         None),
+    (r'//[^\n]*',           None),
+    (r'/\*.*?\*/',          None),
+    (r'\d+\.\d*|\.\d+',    'FLOAT_LIT'),
+    (r'\d+',                'INT_LIT'),
+    (r"'\\?.'",             'CHAR_LIT'),
+    (r'"[^"]*"',            'STRING_LIT'),
+    (r'[a-zA-Z_]\w*',      'IDENT'),
+    (r'==',                 'EQ'),
+    (r'!=',                 'NEQ'),
+    (r'<=',                 'LEQ'),
+    (r'>=',                 'GEQ'),
+    (r'&&',                 'AND'),
+    (r'\|\|',               'OR'),
+    (r'\+\+',               'INC'),
+    (r'--',                 'DEC'),
+    (r'<',                  'LT'),
+    (r'>',                  'GT'),
+    (r'=',                  'ASSIGN'),
+    (r'\+',                 'PLUS'),
+    (r'-',                  'MINUS'),
+    (r'\*',                 'STAR'),
+    (r'/',                  'SLASH'),
+    (r'%',                  'MOD'),
+    (r'!',                  'NOT'),
+    (r'&',                  'AMP'),
+    (r'\(',                 'LPAREN'),
+    (r'\)',                 'RPAREN'),
+    (r'\{',                 'LBRACE'),
+    (r'\}',                 'RBRACE'),
+    (r'\[',                 'LBRACKET'),
+    (r'\]',                 'RBRACKET'),
+    (r';',                  'SEMI'),
+    (r',',                  'COMMA'),
 ]
 
-# Compile all patterns once
 COMPILED = [
     (re.compile(pat, re.DOTALL), tok)
     for pat, tok in TOKEN_PATTERNS
 ]
 
 
-# ─── Token dataclass ──────────────────────────────────────────────────────────
-
 class Token:
-    __slots__ = ('type', 'value', 'line')
-
     def __init__(self, type_, value, line):
         self.type  = type_
         self.value = value
         self.line  = line
 
     def __repr__(self):
-        return f"Token({self.type}, {self.value!r}, line={self.line})"
+        return f'Token({self.type}, {self.value!r}, line={self.line})'
 
-
-# ─── Lexer ────────────────────────────────────────────────────────────────────
 
 class LexerError(Exception):
     pass
 
 
-def tokenize(source: str) -> list[Token]:
-    """
-    Turn a C source string into a list of Token objects.
-    Raises LexerError on unrecognized characters.
-    """
+def tokenize(source):
     tokens = []
     pos    = 0
     line   = 1
-    length = len(source)
 
-    while pos < length:
+    while pos < len(source):
         matched = False
 
         for regex, tok_type in COMPILED:
             m = regex.match(source, pos)
             if m:
                 text = m.group(0)
-                # Count newlines to track line number
                 line += text.count('\n')
 
                 if tok_type is not None:
-                    # Promote identifiers that are keywords
                     actual_type = tok_type
                     if tok_type == 'IDENT' and text in KEYWORDS:
-                        actual_type = f'KW_{text.upper()}'  # e.g. KW_INT
+                        actual_type = f'KW_{text.upper()}'
 
-                    # Clean up literal values
                     value = text
                     if tok_type == 'INT_LIT':
                         value = int(text)
                     elif tok_type == 'FLOAT_LIT':
                         value = float(text)
                     elif tok_type == 'CHAR_LIT':
-                        # Strip the surrounding quotes; handle \n etc.
                         inner = text[1:-1]
-                        if inner.startswith('\\'):
-                            escapes = {'n': '\n', 't': '\t', 'r': '\r',
-                                       '0': '\0', '\\': '\\', "'": "'"}
-                            value = escapes.get(inner[1], inner[1])
-                        else:
-                            value = inner
+                        escapes = {'n':'\n','t':'\t','r':'\r','0':'\0','\\':'\\'}
+                        value = escapes.get(inner[1], inner[1]) if inner.startswith('\\') else inner
                     elif tok_type == 'STRING_LIT':
-                        value = text[1:-1]  # strip quotes
+                        value = text[1:-1]
 
                     tokens.append(Token(actual_type, value, line))
 
@@ -128,25 +103,7 @@ def tokenize(source: str) -> list[Token]:
                 break
 
         if not matched:
-            raise LexerError(
-                f"Unexpected character {source[pos]!r} at line {line}"
-            )
+            raise LexerError(f"Unknown character {source[pos]!r} at line {line}")
 
     tokens.append(Token('EOF', None, line))
     return tokens
-
-
-# ─── Quick test ───────────────────────────────────────────────────────────────
-
-if __name__ == '__main__':
-    sample = """
-    int main() {
-        int x = 5 + 3;
-        if (x > 6) {
-            return x;
-        }
-        return 0;
-    }
-    """
-    for tok in tokenize(sample):
-        print(tok)
