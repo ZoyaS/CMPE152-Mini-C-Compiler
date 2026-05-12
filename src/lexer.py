@@ -5,7 +5,7 @@ import re
 KEYWORDS = {
     'int', 'float', 'char', 'void',
     'if', 'else', 'while', 'for', 'return',
-    'break', 'continue',
+    'break', 'continue'
 }
 
 TOKEN_PATTERNS = [

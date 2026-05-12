@@ -95,7 +95,7 @@ class Parser:
         if t == 'KW_FOR':    return self.parse_for()
         if t == 'KW_RETURN': return self.parse_return()
         if t == 'LBRACE':    return self.parse_block()
-        if t == 'IDENT' and self.peek().value == 'print':
+        if t == 'IDENT' and self.peek().value == 'printf':
             return self.parse_print()
         if self.is_type_start():
             return self.parse_local_var()

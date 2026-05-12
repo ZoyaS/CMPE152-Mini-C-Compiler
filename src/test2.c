@@ -1,3 +1,4 @@
+
 int factorial(int n) {
     if (n <= 1) {
         return 1;
@@ -7,7 +8,7 @@ int factorial(int n) {
 }
 
 int main() {
-    print(factorial(3));
-    print(factorial(5));
+    printf(factorial(3));
+    printf(factorial(5));
     return 0;
 }

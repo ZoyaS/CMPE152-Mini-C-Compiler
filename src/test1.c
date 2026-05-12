@@ -4,6 +4,6 @@ int main() {
   for (int i = 1; i <= 10; i = i + 1) {
     sum = sum + i;
   }
-  print(sum);
+  printf(sum);
   return 0;
 }
